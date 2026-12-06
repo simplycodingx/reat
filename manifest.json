@@ -1,0 +1,18 @@
+{
+  "name": "REat Store POS",
+  "short_name": "REat Store",
+  "description": "Receive and manage live customer orders",
+  "start_url": "/reat/store.html",
+  "scope": "/reat/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ff6b00",
+  "icons": [
+    {
+      "src": "logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
