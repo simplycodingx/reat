@@ -1,4 +1,4 @@
-const CACHE_NAME = 'reat-store-v2';
+const CACHE_NAME = 'reat-store-v3';
 const PRECACHE_ASSETS = [
   './',
   './index.html',
