@@ -1,3 +1,8 @@
+
+
+
+HTML icon
+index
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -673,6 +678,8 @@ keepScreenAwake();
             }, 3000);
         }
 
+        let wasSyncedToMain = false;
+
         function stopSideWatchdog() {
             if (sideWatchdogTimer) {
                 clearInterval(sideWatchdogTimer);
@@ -688,17 +695,37 @@ keepScreenAwake();
                     stopSideWatchdog();
                     return;
                 }
-                if (!navigator.onLine || !state.isOnline || !state.syncCode) return;
+                if (!wasSyncedToMain || !navigator.onLine || !state.syncCode) return;
                 const silentMs = Date.now() - lastMainHeartbeatAt;
-                const disconnected = !mainConnection || !mainConnection.open;
-                if (disconnected && silentMs > 8500) {
-                    promoteSideToFailoverHost();
+                // WebRTC DataConnection.open stays true for ~20s after peer loses internet; check heartbeat silence directly!
+                if (silentMs > 6500) {
+                    if (mainConnection) {
+                        try { mainConnection.close(); } catch (e) {}
+                        mainConnection = null;
+                    }
+                    const dot = document.getElementById('lanDot');
+                    const idLabel = document.getElementById('myPeerId');
+                    if (state.isOnline) {
+                        promoteSideToFailoverHost();
+                    } else {
+                        if (dot) dot.className = 'lan-indicator offline';
+                        if (idLabel) idLabel.innerText = 'Main Offline (Standby)';
+                        startSideAutoReconnect();
+                    }
                 }
-            }, 2500);
+            }, 2000);
         }
 
         function promoteSideToFailoverHost() {
             if (isMainTerminal || !state.isOnline || !navigator.onLine) return;
+            if (mainConnection) {
+                try { mainConnection.close(); } catch (e) {}
+                mainConnection = null;
+            }
+            if (sideReconnectTimer) {
+                clearInterval(sideReconnectTimer);
+                sideReconnectTimer = null;
+            }
             isMainTerminal = true;
             isFailoverHost = true;
             stopSideWatchdog();
@@ -706,46 +733,65 @@ keepScreenAwake();
             const idLabel = document.getElementById('myPeerId');
             if (dot) dot.className = 'lan-indicator online';
             if (idLabel) idLabel.innerText = `${state.syncCode} (Failover Host)`;
+            publicBindRetryCount = 0;
             bindPublicCustomerListener();
             startMainHeartbeatLoop();
-            // Keep polling in the background so if original Main returns, we reconcile & yield cleanly
             startFailoverRecoveryProbe();
             renderAll();
         }
 
         let failoverProbeTimer = null;
+        let isHandingBackFailover = false;
         function startFailoverRecoveryProbe() {
             if (failoverProbeTimer) clearInterval(failoverProbeTimer);
+            isHandingBackFailover = false;
             failoverProbeTimer = setInterval(() => {
                 if (!isFailoverHost || !isMainTerminal) {
                     clearInterval(failoverProbeTimer);
                     failoverProbeTimer = null;
                     return;
                 }
-                if (!navigator.onLine || !state.syncCode || !staffSyncPeer || staffSyncPeer.destroyed) return;
+                if (isHandingBackFailover || !navigator.onLine || !state.syncCode || !staffSyncPeer || staffSyncPeer.destroyed) return;
                 const probeConn = staffSyncPeer.connect('reat-sync-' + state.syncCode);
                 const probeTimeout = setTimeout(() => {
                     try { probeConn.close(); } catch (e) {}
-                }, 3500);
+                }, 3000);
                 probeConn.on('open', () => {
                     clearTimeout(probeTimeout);
-                    // Original Main terminal is back online! Reconcile and step down from failover host
-                    isFailoverHost = false;
-                    isMainTerminal = false;
+                    if (isHandingBackFailover) { try { probeConn.close(); } catch (e) {} return; }
+                    isHandingBackFailover = true;
+                    clearInterval(failoverProbeTimer);
+                    failoverProbeTimer = null;
+
+                    // 1. Release public store ID & lobby immediately so original Main can reclaim customer hosting
                     if (mainHeartbeatTimer) { clearInterval(mainHeartbeatTimer); mainHeartbeatTimer = null; }
+                    if (publicBindRetryTimer) { clearTimeout(publicBindRetryTimer); publicBindRetryTimer = null; }
                     leavePublicDirectoryLobby();
                     if (publicCustomerPeer) {
                         try { publicCustomerPeer.destroy(); } catch (e) {}
                         publicCustomerPeer = null;
                     }
-                    try { probeConn.close(); } catch (e) {}
-                    connectToMainTerminal(state.syncCode, true);
-                    startSideAutoReconnect();
+                    connectedCustomers = [];
+
+                    // 2. Push full failover state (all orders & toggles accumulated while Main was offline) directly to Main
+                    try {
+                        probeConn.send({ type: 'FAILOVER_HANDOFF', payload: state });
+                    } catch (e) {}
+
+                    // 3. Step back down to Side terminal and bind normal mainConnection
+                    isFailoverHost = false;
+                    isMainTerminal = false;
+                    setTimeout(() => {
+                        try { probeConn.close(); } catch (e) {}
+                        isHandingBackFailover = false;
+                        connectToMainTerminal(state.syncCode, true);
+                        startSideAutoReconnect();
+                    }, 500);
                 });
                 probeConn.on('error', () => {
                     clearTimeout(probeTimeout);
                 });
-            }, 5000);
+            }, 4000);
         }
 
         function getOrderUniqueKey(o) {
@@ -857,6 +903,7 @@ keepScreenAwake();
 
             conn.on('open', () => {
                 if (mainConnection !== conn) return;
+                wasSyncedToMain = true;
                 state.syncCode = code;
                 pendingSideSync = false;
                 lastMainHeartbeatAt = Date.now();
@@ -1068,18 +1115,56 @@ keepScreenAwake();
                 connectedSideTerminals = connectedSideTerminals.filter(c => c.peer !== conn.peer);
                 connectedSideTerminals.push(conn);
                 renderAll();
+
+                conn.on('open', () => {
+                    try {
+                        conn.send({ type: 'SYNC_DATA', payload: state });
+                        conn.send({
+                            type: 'MAIN_HEARTBEAT',
+                            isOnline: Boolean(state.isOnline),
+                            metaUpdatedAt: state.metaUpdatedAt || 0,
+                            ts: Date.now()
+                        });
+                    } catch (e) {}
+                });
                
                 conn.on('data', (data) => {
                     if (!data || !data.type) return;
+                    if (data.type === 'FAILOVER_HANDOFF') {
+                        const prevOnline = Boolean(state.isOnline);
+                        if (data.payload) {
+                            state = mergeStatesBidirectional(state, data.payload, true);
+                        }
+                        const sw = document.getElementById('storeOnlineSwitch');
+                        if (sw) sw.checked = Boolean(state.isOnline);
+                        localStorage.setItem('reatState1_0', JSON.stringify(state));
+                        if (state.isOnline) {
+                            publicBindRetryCount = 0;
+                            setTimeout(() => {
+                                if (isMainTerminal && state.isOnline && navigator.onLine) {
+                                    bindPublicCustomerListener();
+                                }
+                            }, 800);
+                        } else if (prevOnline) {
+                            leavePublicDirectoryLobby();
+                            if (publicCustomerPeer) { try { publicCustomerPeer.destroy(); } catch(e){} publicCustomerPeer = null; }
+                        }
+                        renderAll();
+                        broadcastState();
+                        return;
+                    }
                     if (data.type === 'STORE_TOGGLE') {
                         const prevOnline = Boolean(state.isOnline);
                         applyRemoteMetaIfNewer(data);
                         if (data.payload) {
                             state = mergeStatesBidirectional(state, data.payload, true);
                         }
+                        const sw = document.getElementById('storeOnlineSwitch');
+                        if (sw) sw.checked = Boolean(state.isOnline);
                         localStorage.setItem('reatState1_0', JSON.stringify(state));
                         if (prevOnline !== Boolean(state.isOnline)) {
                             if (state.isOnline) {
+                                publicBindRetryCount = 0;
                                 bindPublicCustomerListener();
                             } else {
                                 leavePublicDirectoryLobby();
@@ -1087,7 +1172,7 @@ keepScreenAwake();
                             }
                         }
                         renderAll();
-                        broadcastState(conn.peer);
+                        broadcastState();
                         return;
                     }
                     if (data.type === 'POS_SYNC_REQUEST') {
@@ -1099,8 +1184,10 @@ keepScreenAwake();
                             if (sw) sw.checked = Boolean(state.isOnline);
                             localStorage.setItem('reatState1_0', JSON.stringify(state));
                             if (prevOnline !== Boolean(state.isOnline)) {
-                                if (state.isOnline) bindPublicCustomerListener();
-                                else {
+                                if (state.isOnline) {
+                                    publicBindRetryCount = 0;
+                                    bindPublicCustomerListener();
+                                } else {
                                     leavePublicDirectoryLobby();
                                     if (publicCustomerPeer) { try { publicCustomerPeer.destroy(); } catch(e){} publicCustomerPeer = null; }
                                 }
@@ -1116,8 +1203,10 @@ keepScreenAwake();
                         if (sw) sw.checked = Boolean(state.isOnline);
                         localStorage.setItem('reatState1_0', JSON.stringify(state));
                         if (prevOnline !== Boolean(state.isOnline)) {
-                            if (state.isOnline) bindPublicCustomerListener();
-                            else {
+                            if (state.isOnline) {
+                                publicBindRetryCount = 0;
+                                bindPublicCustomerListener();
+                            } else {
                                 leavePublicDirectoryLobby();
                                 if (publicCustomerPeer) { try { publicCustomerPeer.destroy(); } catch(e){} publicCustomerPeer = null; }
                             }
@@ -1311,15 +1400,15 @@ keepScreenAwake();
 
             publicCustomerPeer.on('error', (err) => {
                 if (err.type === 'unavailable-id') {
-                    // Retry up to 3 times (every 2.5s) in case PeerJS cloud signaling is still releasing our own previous session ID after an internet drop
-                    if (state.isOnline && isMainTerminal && publicBindRetryCount < 3) {
+                    // Retry up to 6 times (every 2s) in case PeerJS cloud signaling or a failover side terminal is still releasing the store Peer ID
+                    if (state.isOnline && isMainTerminal && publicBindRetryCount < 6) {
                         publicBindRetryCount++;
                         if (publicBindRetryTimer) clearTimeout(publicBindRetryTimer);
                         publicBindRetryTimer = setTimeout(() => {
                             if (state.isOnline && isMainTerminal && navigator.onLine) {
                                 bindPublicCustomerListener();
                             }
-                        }, 2500);
+                        }, 2000);
                         return;
                     }
                     publicBindRetryCount = 0;
@@ -1394,6 +1483,8 @@ keepScreenAwake();
         }
 
         function disconnectMain() {
+            wasSyncedToMain = false;
+            stopSideWatchdog();
             if (sideReconnectTimer) { clearInterval(sideReconnectTimer); sideReconnectTimer = null; }
             if(mainConnection) mainConnection.close();
             mainConnection = null;
@@ -2143,11 +2234,14 @@ keepScreenAwake();
         function toggleStoreOnline() {
             state.isOnline = document.getElementById('storeOnlineSwitch').checked;
             touchStateMeta();
+            localStorage.setItem('reatState1_0', JSON.stringify(state));
+
             if (isMainTerminal) {
                 if (!state.isOnline) {
                     if (publicBindRetryTimer) { clearTimeout(publicBindRetryTimer); publicBindRetryTimer = null; }
                     leavePublicDirectoryLobby();
                     if (publicCustomerPeer) { try { publicCustomerPeer.destroy(); } catch(e){} publicCustomerPeer = null; }
+                    connectedCustomers = [];
                     if (isFailoverHost) {
                         isFailoverHost = false;
                         isMainTerminal = false;
@@ -2157,9 +2251,10 @@ keepScreenAwake();
                     publicBindRetryCount = 0;
                     bindPublicCustomerListener();
                 }
+                broadcastState();
             } else {
-                // Side terminal toggled Store Online: send explicit STORE_TOGGLE to Main (or promote if Main is offline)
-                if (mainConnection && mainConnection.open) {
+                // Side terminal toggled Store Online: push STORE_TOGGLE to Main immediately
+                if (mainConnection && mainConnection.open && (Date.now() - lastMainHeartbeatAt) <= 6500) {
                     try {
                         mainConnection.send({
                             type: 'STORE_TOGGLE',
@@ -2170,15 +2265,18 @@ keepScreenAwake();
                         pendingSideSync = false;
                     } catch (e) {
                         pendingSideSync = true;
+                        startSideAutoReconnect();
                     }
                 } else {
                     pendingSideSync = true;
-                    if (state.isOnline && navigator.onLine) {
+                    if (state.isOnline && navigator.onLine && wasSyncedToMain) {
                         promoteSideToFailoverHost();
+                    } else {
+                        startSideAutoReconnect();
                     }
                 }
+                if (isStoreRoute) renderAll();
             }
-            broadcastState();
         }
 
         function updateStoreName() {
@@ -2736,3 +2834,4 @@ keepScreenAwake();
     </script>
 </body>
 </html>
+Processed and analyzed in code
