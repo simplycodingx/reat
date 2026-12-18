@@ -1,0 +1,45 @@
+REat for GitHub Pages | No Render, database or order queue
+
+1. Back up your records. Extract this ZIP. Upload index.html, store.html,
+manifest.json, logo.png, sw.js and LICENSE together to your existing
+GitHub Pages publishing folder. Replace the previous versions. No build
+step or server files are needed. Old config.js and relay.js are unused.
+Use the original HTTPS address, device and browser profile to keep local
+sales and menu data. Do not clear site storage. Close old tabs and reload
+online twice to update the PWA. The staff page ends in /store.html.
+
+2. Unlock the POS. In System Control choose a unique store name with
+letters and numbers. Turn STORE ONLINE off before setting up TURN.
+Direct connections can work without TURN. For restrictive networks use
+a managed TURN service, e.g. https://www.metered.ca/turn-server/
+Create fresh TURN credentials. Revoke the old ones exposed in the previous
+HTML. Check provider traffic limits and costs. Do not paste an account API
+key into REat or publish a password in GitHub.
+
+3. Open System Control > TURN relay for mobile networks. Enter the provider's
+actual TURN URLs separated by commas, then the matching TURN username
+and password. For example only, the format is
+turn:example.org:3478, turns:example.org:443?transport=tcp
+Include UDP and TLS/TCP URLs if your provider offers them. Use Apply relay.
+Credentials last in that staff tab only. Re-enter them after closing it.
+The staff device offers a relayed route. Customers use the shared link
+without credentials. TURN configured means the settings were accepted
+locally. It does not prove that authentication or connectivity succeeded.
+
+4. Turn STORE ONLINE on. Wait for Portal live. Use COPY LINK in System
+Control. Share that link, not the staff page. The portal uses a direct link
+or store-name search instead of a public directory. Keep the main device
+awake and connected. PeerJS cloud handles discovery. The relay may carry
+traffic. No external database or server deployment is used.
+
+5. Test with the staff device on Wi-Fi and another phone on mobile data.
+Order one item, match its C number and verify stock and status. If it fails,
+check TURN credentials, expiry, traffic quota, store name and both networks.
+Reload both pages online. If an order is unconfirmed, ask the counter before
+retrying. Check offline POS by reopening store.html in airplane mode after
+the service worker has installed. Restore internet and reopen the store.
+
+Anyone who knows the store name can try to order. Store names are not
+verified identities. Verify the recipient and payment in person. Local data
+has no cloud backup. Losing internet pauses remote ordering. Staff-to-staff
+sync still uses direct PeerJS connections. No network is guaranteed.
